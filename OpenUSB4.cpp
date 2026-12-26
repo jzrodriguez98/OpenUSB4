@@ -2895,7 +2895,7 @@ void OpenUSB4::publishHostTbTopology(uint16_t vid, uint16_t did, uint8_t rev,
             snprintf(pname, sizeof(pname), "IOThunderboltPort@%u", slot->lane0Port);
             p0->setName(pname);
             tbSetPortLinkProperties(p0, slot->lane0Port, 0, slot->receptacleId,
-                                    slot->lane0SupSpeed, slot->lane0SupWidth, 0, 0);
+                                    slot->lane0SupSpeed, slot->lane0SupWidth, curSpd0, curW0);
             slot->hostLane0Node = p0;
         } else {
             OSSafeReleaseNULL(p0);
