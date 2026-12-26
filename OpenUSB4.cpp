@@ -1514,6 +1514,7 @@ bool OpenUSB4::icmInit() {
 // ring, in FIFO order. Advance the tail before dispatch because icmHandleEvent()
 // may issue its own icmRequest() and enqueue further events.
 void OpenUSB4::dispatchDeferredIcmEvent() {
+    bool dispatched = false;
     while (fDeferredIcmTail != fDeferredIcmHead) {
         uint8_t idx = fDeferredIcmTail;
         uint32_t len = fDeferredIcmQueueLen[idx];
@@ -1529,6 +1530,17 @@ void OpenUSB4::dispatchDeferredIcmEvent() {
         }
         memcpy(words, fDeferredIcmQueue[idx], n * 4);
         icmHandleEvent(words, n);
+        dispatched = true;
+    }
+
+    // A queued ICM event may have marked diagnostics dirty when received,
+    // but the timer can consume that flag before this deferred dispatch.
+    // Mark it dirty again only after the event has actually been handled.
+    if (dispatched) {
+        fLinkDiagDirty = true;
+        if (fHotPlugTimer) {
+            fHotPlugTimer->setTimeoutMS(80);
+        }
     }
 }
 
