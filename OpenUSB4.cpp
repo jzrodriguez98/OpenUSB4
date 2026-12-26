@@ -1268,6 +1268,18 @@ bool OpenUSB4::icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
                 setProperty("Stage2_LastICMEvent", evt);
                 LOG("ICM: deferred event %s", evt);
                 enqueueIcmEvent(hostPkt, payloadLen);
+            } else if (validShape && crcOk &&
+                       (pdf == kUSB4PkgEvent || pdf == kUSB4PkgError)) {
+                // Standard USB4 hot-plug/error packets can arrive while an
+                // ICM command owns the control RX ring.  Unlike ICM events,
+                // these handlers only enqueue their acknowledgements on TX
+                // and schedule follow-up work; they do not consume RX or
+                // synchronously issue another ICM request.
+                // Pass the original wire-order dwords: handleAsyncPacket()
+                // performs its own BE-to-host conversion.
+                const uint32_t *beWords =
+                    reinterpret_cast<const uint32_t *>(rxBuf);
+                handleAsyncPacket(pdf, beWords, payloadLen / 4);
             } else {
                 LOG("ICM: async rx pdf=%u len=%u crc=%u code=0x%02x",
                     pdf, len, crcOk ? 1 : 0, lastCode);
