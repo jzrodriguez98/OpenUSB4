@@ -180,7 +180,7 @@ private:
     bool     fLinkDiagDirty;
     bool     fLinkDiagValid;
     uint32_t fLinkDiagTicks;
-    char     fLinkDiagLast[256];
+    char     fLinkDiagLast[1024];
 
     // Stage 7: USB4 XDomain / Apple ThunderboltIP networking
     bool     fXdUp;
