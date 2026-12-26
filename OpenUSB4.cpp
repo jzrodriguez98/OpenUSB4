@@ -3422,7 +3422,7 @@ void OpenUSB4::publishLinkDiagnostics(const char *tag) {
     if (!fRingsStarted || !fBar0Base || !tag) {
         return;
     }
-    char buf[512];
+    char buf[1024];
     int pos = 0;
 
     uint32_t sw[5] = {0};
