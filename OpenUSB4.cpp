@@ -2990,6 +2990,8 @@ void OpenUSB4::removeDownstreamTbNode(USB4PortSlot *slot) {
     }
     bool hadDs = (slot->dsLinkPortNode != nullptr || slot->dsSwitchNode != nullptr);
 
+    removeDownstream2TbNode(slot);
+
     if (slot->dsSwPort1Node) {
         detachAndReleaseTbNode(slot->dsSwPort1Node, slot->dsSwitchNode);
         slot->dsSwPort1Node = nullptr;
@@ -3040,6 +3042,303 @@ void OpenUSB4::teardownHostTbTopology() {
     if (fTbController) {
         detachAndReleaseTbNode(fTbController, this);
         fTbController = nullptr;
+    }
+}
+
+void OpenUSB4::removeDownstream2TbNode(USB4PortSlot *slot) {
+    if (!slot) {
+        return;
+    }
+    bool had = (slot->ds2SwitchNode || slot->ds2LinkPortNode || slot->ds2DownPortNode);
+    if (slot->ds2SwitchNode) {
+        detachAndReleaseTbNode(slot->ds2SwitchNode, slot->ds2LinkPortNode);
+        slot->ds2SwitchNode = nullptr;
+    }
+    if (slot->ds2LinkPortNode) {
+        detachAndReleaseTbNode(slot->ds2LinkPortNode, slot->ds2DownPortNode);
+        slot->ds2LinkPortNode = nullptr;
+    }
+    if (slot->ds2DownPortNode) {
+        detachAndReleaseTbNode(slot->ds2DownPortNode, slot->dsSwitchNode);
+        slot->ds2DownPortNode = nullptr;
+    }
+    slot->ds2Route = 0;
+    slot->ds2Port = 0;
+    if (had) {
+        bumpTbGeneration();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discrete firmware-ICM (Maple Ridge): read-only downstream reporting.
+//
+// The controller firmware owns links and tunnels, so the driver never writes
+// router/port state here. System Information only shows "Device connected"
+// when the host IOThunderboltPort has a child link port and a child
+// IOThunderboltSwitchUSB4 (Depth >= 1), so those nodes are built from reads of
+// the downstream routers' header and lane adapters.
+// ---------------------------------------------------------------------------
+bool OpenUSB4::probeRouterReadOnly(uint64_t route, USB4RouterProbe *out) {
+    if (!out) {
+        return false;
+    }
+    bzero(out, sizeof(*out));
+    uint32_t dw[5] = {0};
+    uint8_t respPort = 0;
+    if (!cfgRead(route, kUSB4SpaceSwitch, 0, 0, 5, dw, 300, &respPort)) {
+        return false;
+    }
+    uint16_t vid = static_cast<uint16_t>(dw[0] & 0xffffU);
+    if (vid == 0x0000U || vid == 0xffffU) {
+        return false;
+    }
+    out->vid     = vid;
+    out->did     = static_cast<uint16_t>((dw[0] >> 16) & 0xffffU);
+    out->rev     = static_cast<uint8_t>((dw[1] >> 24) & 0xffU);
+    out->maxPort = static_cast<uint8_t>((dw[1] >> 14) & 0x3fU);
+    out->ver     = static_cast<uint8_t>((dw[4] >> 24) & 0xffU);
+    uint8_t cfgUp = static_cast<uint8_t>((dw[1] >> 8) & 0x3fU);
+    out->upPort  = respPort ? respPort : cfgUp;
+    if (out->upPort == 0) {
+        out->upPort = 1;
+    }
+    uint32_t ph[8] = {0};
+    if (cfgRead(route, kUSB4SpacePort, out->upPort, 0, 8, ph, 200)) {
+        char caps[96];
+        uint8_t laneOff = 0, adapOff = 0, usb4Off = 0;
+        dumpCapList(route, kUSB4SpacePort, out->upPort, static_cast<uint8_t>(ph[1] & 0xffU),
+                    caps, sizeof(caps), &laneOff, &adapOff, &usb4Off);
+        out->upLaneCap = laneOff;
+    }
+    out->headerOk = 1;
+    return true;
+}
+
+void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uint8_t downPort,
+                                        uint8_t downLaneCap, const USB4RouterProbe *r2) {
+    if (!slot || !slot->dsSwitchNode || !r2) {
+        return;
+    }
+    removeDownstream2TbNode(slot);
+
+    uint32_t supSpd = 0x0cU, supW = 0x03U, curSpd = 0, curW = 0;
+    readLaneLinkCaps(slot->lane0Port, downPort, downLaneCap, &supSpd, &supW, &curSpd, &curW);
+    if (curSpd == 0) curSpd = 0x04U;
+    if (curW == 0)   curW   = 0x01U;
+
+    // Router 1 downstream lane port -> router 2 upstream port -> router 2 switch (Depth = 2)
+    IOThunderboltPort *down = OSTypeAlloc(IOThunderboltPort);
+    if (!down || !down->init() || !down->attach(slot->dsSwitchNode)) {
+        OSSafeReleaseNULL(down);
+        return;
+    }
+    char nm[32];
+    snprintf(nm, sizeof(nm), "IOThunderboltPort@%u", downPort);
+    down->setName(nm);
+    tbSetPortLinkProperties(down, downPort, 0, 0, supSpd, supW, curSpd, curW);
+    slot->ds2DownPortNode = down;
+
+    IOThunderboltPort *link = OSTypeAlloc(IOThunderboltPort);
+    if (!link || !link->init() || !link->attach(down)) {
+        OSSafeReleaseNULL(link);
+        removeDownstream2TbNode(slot);
+        return;
+    }
+    snprintf(nm, sizeof(nm), "IOThunderboltPort@%u", r2->upPort);
+    link->setName(nm);
+    tbSetPortLinkProperties(link, r2->upPort, 0, 1, curSpd, curW, curSpd, curW);
+    slot->ds2LinkPortNode = link;
+
+    IOThunderboltSwitchUSB4 *sw = OSTypeAlloc(IOThunderboltSwitchUSB4);
+    if (!sw || !sw->init() || !sw->attach(link)) {
+        OSSafeReleaseNULL(sw);
+        removeDownstream2TbNode(slot);
+        return;
+    }
+    uint64_t uid = readRouterUID(route2, r2->vid, r2->did, r2->upLaneCap != 0);
+    uint32_t reportVer = (r2->ver >= 0x10U) ? 0x20U : 0x03U;
+    sw->setName("IOThunderboltSwitchUSB4");
+    tbSetSwitchProperties(sw, 2, route2, uid, r2->vid, r2->did, r2->rev, reportVer, r2->upPort,
+                          tbLookupVendorName(r2->vid), tbLookupModelName(r2->vid, r2->did));
+    slot->ds2SwitchNode = sw;
+    slot->ds2Route = route2;
+    slot->ds2Port = downPort;
+
+    bumpTbGeneration();
+    LOG("Stage 6: Published 2nd-hop %s %s on Receptacle %u (route=0x%llx uid=0x%llx)",
+        tbLookupVendorName(r2->vid), tbLookupModelName(r2->vid, r2->did), slot->receptacleId,
+        (unsigned long long)route2, (unsigned long long)uid);
+}
+
+// Find a lane adapter with an active (CL0) link below router 1 and report the
+// router behind it. Returns true if the caller should retry soon (link still
+// training or header not readable yet).
+bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1) {
+    if (!slot || !r1) {
+        return false;
+    }
+    const uint64_t route1 = slot->lane0Port;
+    char key[40];
+    char val[200];
+    snprintf(key, sizeof(key), "Stage6_ICM_DS2_P%02u", slot->lane0Port);
+
+    uint8_t limit = (r1->maxPort > 24) ? 24 : r1->maxPort;
+    uint8_t child = 0, childLaneCap = 0;
+    bool training = false;
+    for (uint8_t p = 1; p <= limit; p++) {
+        if ((p & 1U) == 0 || p == r1->upPort || (p + 1U) == r1->upPort) {
+            continue; // lane 0 adapters only, never the upstream pair
+        }
+        uint32_t ph[8] = {0};
+        if (!cfgRead(route1, kUSB4SpacePort, p, 0, 8, ph, 150)) {
+            continue;
+        }
+        if ((ph[2] & 0xffffffU) != kUSB4PortLane) {
+            continue;
+        }
+        char caps[96];
+        uint8_t laneOff = 0, adapOff = 0, usb4Off = 0;
+        dumpCapList(route1, kUSB4SpacePort, p, static_cast<uint8_t>(ph[1] & 0xffU),
+                    caps, sizeof(caps), &laneOff, &adapOff, &usb4Off);
+        if (laneOff == 0) {
+            continue;
+        }
+        uint32_t lc[2] = {0};
+        if (!cfgRead(route1, kUSB4SpacePort, p, laneOff, 2, lc, 150)) {
+            continue;
+        }
+        uint32_t st = (lc[1] >> 26) & 0xfU;
+        if (st == 2U) {
+            child = p;
+            childLaneCap = laneOff;
+            break;
+        }
+        if (st == 1U) {
+            training = true;
+        }
+    }
+
+    if (child == 0) {
+        if (slot->ds2SwitchNode) {
+            removeDownstream2TbNode(slot);
+        }
+        setProperty(key, training ? "none_training" : "none");
+        return training;
+    }
+
+    const uint64_t route2 = route1 | (static_cast<uint64_t>(child) << 8);
+    if (slot->ds2SwitchNode && slot->ds2Route == route2) {
+        return false; // already published
+    }
+    USB4RouterProbe r2;
+    if (!probeRouterReadOnly(route2, &r2)) {
+        snprintf(val, sizeof(val), "probe_failed route=0x%llx port=%u rx=[%s]",
+                 (unsigned long long)route2, child, fLastCfgDiag);
+        setProperty(key, val);
+        return true;
+    }
+    publishDownstream2TbNode(slot, route2, child, childLaneCap, &r2);
+    snprintf(val, sizeof(val), "published route=0x%llx via_port=%u VID=0x%04x DID=0x%04x up=%u ver=0x%02x",
+             (unsigned long long)route2, child, r2.vid, r2.did, r2.upPort, r2.ver);
+    setProperty(key, val);
+    return false;
+}
+
+void OpenUSB4::icmReportDownstream(const char *why) {
+    if (!fDiscreteFwCm || !fRingsStarted || !fTbRootSwitch || !why) {
+        return;
+    }
+    bool retry = false;
+    for (uint8_t i = 0; i < fPortCount && i < MAX_USB4_PORTS; i++) {
+        USB4PortSlot *slot = &fPorts[i];
+        if (!slot->hostLane0Node || slot->lane0Port == 0 || slot->lane0CapOff == 0) {
+            continue;
+        }
+        uint32_t lc[2] = {0, 0};
+        if (!cfgRead(0, kUSB4SpacePort, slot->lane0Port, slot->lane0CapOff, 2, lc, 150)) {
+            continue; // transient read failure: leave what is published untouched
+        }
+        const uint32_t st = (lc[1] >> 26) & 0xfU;
+        slot->lastLaneState = static_cast<uint8_t>(st);
+
+        char key[40];
+        char val[240];
+        snprintf(key, sizeof(key), "Stage6_ICM_DS_P%02u", slot->lane0Port);
+
+        if (st != 2U) {
+            if (slot->dsSwitchNode || slot->dsLinkPortNode) {
+                removeDownstreamTbNode(slot); // also resets the host port to idle
+                snprintf(val, sizeof(val), "removed (%s) lane_state=%u", why, st);
+                setProperty(key, val);
+                LOG("ICM report: P%02u link down (state=%u), downstream nodes removed", slot->lane0Port, st);
+            }
+            slot->icmDsProbeTries = 0;
+            if (st == 1U && slot->hotPlugRetries < 6) { // TRAINING: look again shortly
+                slot->hotPlugRetries++;
+                retry = true;
+            } else if (st != 1U) {
+                slot->hotPlugRetries = 0;
+            }
+            continue;
+        }
+        slot->hotPlugRetries = 0;
+
+        // Link is up (CL0): mirror the live speed/width on the host port.
+        uint32_t supSpd = 0, supW = 0, curSpd = 0, curW = 0;
+        readLaneLinkCaps(0, slot->lane0Port, slot->lane0CapOff, &supSpd, &supW, &curSpd, &curW);
+        slot->lane0SupSpeed = supSpd;
+        slot->lane0SupWidth = supW;
+
+        const uint64_t route1 = slot->lane0Port; // hop 1 = host lane-0 port number
+        USB4RouterProbe r1;
+        const bool ok = probeRouterReadOnly(route1, &r1);
+        const bool fallbackPublished = (slot->dsSwitchNode && slot->icmDsProbeTries == 0xffU);
+
+        if (ok && (!slot->dsSwitchNode || fallbackPublished)) {
+            if (fallbackPublished) {
+                removeDownstreamTbNode(slot);
+            }
+            publishDownstreamTbNode(slot, route1, r1.vid, r1.did, r1.rev, r1.ver,
+                                    r1.upPort, r1.upLaneCap, 0, 0);
+            slot->icmDsProbeTries = 0;
+            snprintf(val, sizeof(val),
+                     "published (%s) route=0x%llx VID=0x%04x DID=0x%04x up=%u ver=0x%02x spd=0x%x w=%u",
+                     why, (unsigned long long)route1, r1.vid, r1.did, r1.upPort, r1.ver, curSpd, curW);
+            setProperty(key, val);
+            LOG("ICM report: P%02u %s", slot->lane0Port, val);
+        } else if (!ok && !slot->dsSwitchNode) {
+            if (slot->icmDsProbeTries < 3U) {
+                slot->icmDsProbeTries++;
+                snprintf(val, sizeof(val), "probe_failed (%s) tries=%u rx=[%s]",
+                         why, slot->icmDsProbeTries, fLastCfgDiag);
+                setProperty(key, val);
+                retry = true;
+            } else {
+                // The link is demonstrably up but the router header cannot be read:
+                // still reflect the connection (generic identity) and keep retrying.
+                publishDownstreamTbNode(slot, route1, 0x0000, 0x0000, 0, 0x20U, 1, 0, 0, 0);
+                slot->icmDsProbeTries = 0xffU;
+                snprintf(val, sizeof(val), "link_only_fallback (%s) lane_state=2 spd=0x%x w=%u",
+                         why, curSpd, curW);
+                setProperty(key, val);
+                LOG("ICM report: P%02u %s", slot->lane0Port, val);
+            }
+        }
+
+        if (slot->hostLane0Node && !slot->dsSwitchNode) {
+            // No downstream node (yet): at least show the negotiated rate.
+            tbSetPortLinkProperties(slot->hostLane0Node, slot->lane0Port, 0, slot->receptacleId,
+                                    supSpd, supW, curSpd, curW);
+        }
+        if (ok && slot->dsSwitchNode && slot->icmDsProbeTries != 0xffU) {
+            if (icmReportSecondHop(slot, &r1)) {
+                retry = true;
+            }
+        }
+    }
+    if (retry && fHotPlugTimer) {
+        fLinkDiagDirty = true;
+        fHotPlugTimer->setTimeoutMS(300);
     }
 }
 
@@ -3644,6 +3943,9 @@ bool OpenUSB4::enumerateHostRouterICM() {
     }
     publishHostTbTopology(vid, did, rev, upPort, tbVer);
     publishLinkDiagnostics("ICM_Init");
+    if (fDiscreteFwCm) {
+        icmReportDownstream("ICM_Init");
+    }
     return true;
 }
 
@@ -4198,6 +4500,9 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     if (self->fLinkDiagDirty) {
         self->fLinkDiagDirty = false;
         self->publishLinkDiagnostics("Event");
+        if (self->fDiscreteFwCm) {
+            self->icmReportDownstream("Event");
+        }
     }
     if (self->fPendingProbeMask == 0) {
         return;
@@ -4294,6 +4599,11 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
         if (self->fBootSettling) {
             self->fBootSettling = false;
             self->fBootSettleTicks = 0;
+        }
+        if (self->fDiscreteFwCm) {
+            // Cheap safety net if an ICM event was missed: reconcile the published
+            // downstream nodes with the live lane state.
+            self->icmReportDownstream("Watchdog");
         }
         self->scheduleWatchdog();
         return;
