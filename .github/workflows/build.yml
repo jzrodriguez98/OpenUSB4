@@ -1,0 +1,38 @@
+name: Build kext
+
+# Builds OpenUSB4.kext on GitHub's macOS runners. Manual only: Actions tab -> Build kext -> Run workflow.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          xcrun --show-sdk-path
+          xcrun --show-sdk-version
+          ls "$(xcrun --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Headers" | head -5
+
+      - name: Build
+        run: make clean && make
+
+      - name: Check
+        run: make check
+
+      - name: Package
+        run: |
+          ditto -c -k --keepParent build/OpenUSB4.kext OpenUSB4-kext.zip
+          shasum -a 256 build/OpenUSB4.kext/Contents/MacOS/OpenUSB4 | tee OpenUSB4.sha256
+
+      - name: Upload kext
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenUSB4-kext-${{ github.ref_name }}-${{ github.sha }}
+          path: |
+            OpenUSB4-kext.zip
+            OpenUSB4.sha256
+          if-no-files-found: error
