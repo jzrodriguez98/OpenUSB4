@@ -51,6 +51,7 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fUseZeroSof = true; // Match Windows Usb4HostRouter.sys (SOF=0, EOF=PDF)
     fIcmMode = false;
     fNativeUsb4Granted = false;
+    fDiscreteFwCm = false;
     fNetEnabled = true;
     fTbipE2eEnabled = true;
     fIcmMsiVector = 0;
@@ -287,6 +288,16 @@ void OpenUSB4::probePCIConfig() {
         pmCsr = fPCIDevice->configRead32(static_cast<UInt8>(pmCapOffset + 4));
     }
 
+    if (fDiscreteFwCm) {
+        // Maple Ridge has no integrated-NHI VS_CAP block (FW_READY / UUID / LC mailbox /
+        // ForcePower / LTR); do not read or publish those offsets.
+        LOG("PCI: VID=0x%04x DID=0x%04x CMD=0x%04x STS=0x%04x BAR0=0x%016llx PMCSR=0x%08x (discrete, VS_CAP skipped)",
+            vid, did, cmd, sts, (unsigned long long)bar0, pmCsr);
+        publishHexProp("Probe_PCI_CMD", cmd, 16);
+        publishHexProp("Probe_PCI_PMCSR", pmCsr, 32);
+        return;
+    }
+
     uint32_t vsCap9  = fPCIDevice->configRead32(NHI_CFG_VS_CAP_9);
     uint32_t vsCap10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
     uint32_t vsCap11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
@@ -409,6 +420,9 @@ void OpenUSB4::probeACPI() {
 }
 
 bool OpenUSB4::assertForcePower(bool enable) {
+    if (fDiscreteFwCm) {
+        return true; // Maple Ridge: no VS_CAP_22 ForcePower / FW_READY handshake
+    }
     uint32_t val = fPCIDevice->configRead32(NHI_CFG_VS_CAP_22);
     if (enable) {
         val |= VS_CAP_22_FORCE_POWER;
@@ -448,6 +462,9 @@ bool OpenUSB4::assertForcePower(bool enable) {
 }
 
 void OpenUSB4::configureLTR() {
+    if (fDiscreteFwCm) {
+        return; // Maple Ridge: no VS_CAP_15/16 LTR block
+    }
     // Matches Linux icl_nhi_set_ltr()
     uint32_t maxLtr = fPCIDevice->configRead32(NHI_CFG_VS_CAP_16) & 0xffffU;
     uint32_t ltr = (maxLtr << 16) | maxLtr;
@@ -928,8 +945,8 @@ bool OpenUSB4::nhiMailboxCmd(uint8_t cmd, uint32_t data) {
 // firmware can lose the XDomain context and no re-plug can recover the control
 // channel until a full reboot.
 bool OpenUSB4::iclNhiLcMailboxCmd(uint8_t cmd) {
-    if (!fPCIDevice) {
-        return false;
+    if (!fPCIDevice || fDiscreteFwCm) {
+        return false; // Maple Ridge has no VS_CAP_18/19 LC mailbox
     }
     uint32_t out = (static_cast<uint32_t>(cmd) << VS_CAP_19_CMD_SHIFT) & VS_CAP_19_CMD_MASK;
     fPCIDevice->configWrite32(NHI_CFG_VS_CAP_19, out | VS_CAP_19_VALID);
@@ -960,7 +977,7 @@ void OpenUSB4::icmRescan() {
         return;
     }
     uint32_t fwSts = readMMIO32(NHI_REG_FW_STS);
-    if (!(fwSts & NHI_REG_FW_STS_ICM_EN)) {
+    if (!(fwSts & NHI_REG_FW_STS_ICM_EN) && !fDiscreteFwCm) {
         return; // SW CM platform, no ICM firmware handshake
     }
     // A second ICM_DRIVER_READY makes firmware re-emit XDOMAIN_CONNECTED.
@@ -1432,8 +1449,14 @@ bool OpenUSB4::icmInit() {
     setProperty("Stage2_ICM_NVM_Auth",
                 (fwSts & NHI_REG_FW_STS_NVM_AUTH) ? "done" : "pending");
     if (!(fwSts & NHI_REG_FW_STS_ICM_EN)) {
-        setProperty("Stage2_ICM_Mode", "sw_cm");
-        return false;
+        if (!fDiscreteFwCm) {
+            setProperty("Stage2_ICM_Mode", "sw_cm");
+            return false;
+        }
+        // Discrete controller: there is no SW CM to fall back to, so still attempt the
+        // ICM handshake and record that FW_STS did not advertise ICM_EN.
+        setProperty("Stage2_ICM_EN_Clear", "attempting_handshake");
+        LOG("ICM: discrete controller, FW_STS=0x%08x has ICM_EN clear; trying DRIVER_READY anyway", fwSts);
     }
     fIcmMode = false;
     setProperty("Stage2_ICM_Mode", "firmware_icm");
@@ -1448,9 +1471,15 @@ bool OpenUSB4::icmInit() {
     // sending ICM_DRIVER_READY so cold-boot pre-trained links retrain and
     // re-emit XDOMAIN_CONNECTED. Linux icm_complete() (resume) does not do
     // this, hence the one-shot flag.
+    // Skipped on Maple Ridge: forcing a link retrain on boot disturbs the controller's
+    // already-working PCIe tunnels, and Linux only does it for the ICL/TGL flow.
     if (!fIcmPhyPortResetDone) {
         fIcmPhyPortResetDone = true;
-        icmResetConnectedPhyPorts();
+        if (!fDiscreteFwCm) {
+            icmResetConnectedPhyPorts();
+        } else {
+            setProperty("Stage2_ICM_PhyPortReset", "skipped_discrete");
+        }
     }
     if (!icmDriverReady()) {
         // Even if this attempt failed, let the one-shot rescan retry once the
@@ -2741,7 +2770,7 @@ uint64_t OpenUSB4::readRouterUID(uint64_t route, uint16_t vid, uint16_t did, boo
             }
         }
     }
-    if (route == 0 && fPCIDevice) {
+    if (route == 0 && fPCIDevice && !fDiscreteFwCm) {
         uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
         uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
         uint64_t uid = (static_cast<uint64_t>(c11) << 32) | c10;
@@ -3518,7 +3547,8 @@ bool OpenUSB4::enumerateHostRouterICM() {
     fHostUpPort = upPort;
     // Populate deterministic local XDomain UUID from Host Router VS_CAP_10/11
     // (matches Linux icm_icl_set_uuid) so SW CM can reply to XDP UUID_REQUEST immediately.
-    if (fPCIDevice) {
+    // Not on discrete controllers: no VS_CAP_10/11 there, the ICM event supplies the UUIDs.
+    if (fPCIDevice && !fDiscreteFwCm) {
         uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
         uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
         memcpy(fSwCmLocalUuid, &c10, 4);
@@ -3666,7 +3696,8 @@ bool OpenUSB4::enumerateHostRouter() {
     fHostUpPort = upPort;
     // Populate deterministic local XDomain UUID from Host Router VS_CAP_10/11
     // (matches Linux icm_icl_set_uuid) so SW CM can reply to XDP UUID_REQUEST immediately.
-    if (fPCIDevice) {
+    // Not on discrete controllers: no VS_CAP_10/11 there, the ICM event supplies the UUIDs.
+    if (fPCIDevice && !fDiscreteFwCm) {
         uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
         uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
         memcpy(fSwCmLocalUuid, &c10, 4);
@@ -4399,11 +4430,21 @@ bool OpenUSB4::start(IOService *provider) {
     }
     fPCIOpened = true;
 
+    if (const USB4PlatformEntry *plat = usb4FindPlatformByNhi(
+            fPCIDevice->configRead16(kIOPCIConfigVendorID),
+            fPCIDevice->configRead16(kIOPCIConfigDeviceID))) {
+        fDiscreteFwCm = plat->discreteFwCm;
+    }
+
     probePCIConfig();
     if (const USB4PlatformEntry *plat = usb4FindPlatformByNhi(
             fPCIDevice->configRead16(kIOPCIConfigVendorID),
             fPCIDevice->configRead16(kIOPCIConfigDeviceID))) {
         setProperty("Stage1_Platform", plat->modelName);
+    }
+    if (fDiscreteFwCm) {
+        setProperty("Stage1_Discrete_FwCm", "yes");
+        LOG("start: discrete firmware-CM controller: ICM only, no ForcePower/LTR/LC mailbox/PHY port reset/SW CM fallback");
     }
     probeMMIO();
     probeACPI();
@@ -4417,21 +4458,24 @@ bool OpenUSB4::start(IOService *provider) {
     // Linux only reads the confirmed Native USB4 Support bit (tb_acpi_is_native)
     // and never actively evaluates the USB4 _OSC UUID on firmware-ICM platforms.
     evalTDM0PS0();
-    if (fPlatOscSupport & (1U << 18)) {
+    if (!fDiscreteFwCm && (fPlatOscSupport & (1U << 18))) {
         negotiateUSB4OSC(); // SW CM platforms with native USB4 _OSC grant
     } else {
         setProperty("Stage3_OSC_State", "native_usb4_not_granted_icm");
     }
     IOSleep(100); // Allow PMC/IOM firmware handoff
 
-    // Linux icl_nhi_resume(): ForcePower + LTR
-    assertForcePower(true);
-    configureLTR();
+    // Linux icl_nhi_resume(): ForcePower + LTR (integrated NHIs only; Maple Ridge has
+    // no VS_CAP_22/15/16 and its firmware is already running after PERST#)
+    if (!fDiscreteFwCm) {
+        assertForcePower(true);
+        configureLTR();
+    }
 
     // 3. Start Control Ring 0, configure Host Router, bring up connected/hotplug PCIe tunnels
     bool hrOk = false;
     if (initControlRings()) {
-        if (fNativeUsb4Granted) {
+        if (fNativeUsb4Granted && !fDiscreteFwCm) {
             // Pure SW CM path (Lunar Lake / Arrow Lake / Alder Lake with native USB4 _OSC grant).
             // Never probe ICM first here: Lunar Lake sets REG_FW_STS bit 0 (0x800001a1) even in SW CM!
             fIcmMode = false;
@@ -4460,6 +4504,11 @@ bool OpenUSB4::start(IOService *provider) {
             if (icmInit()) {
                 LOG("start: ICM firmware ready, enumerating host router (ICM read-only)");
                 hrOk = enumerateHostRouterICM();
+            } else if (fDiscreteFwCm) {
+                // Never fall back to the SW CM on a discrete controller: it would write
+                // the router/ports and break the firmware-managed PCIe tunnels.
+                setProperty("Stage2_Init_Failure", "discrete_icm_handshake_failed");
+                LOG("start: discrete ICM handshake failed; staying passive (no SW CM fallback)");
             } else {
                 // Fallback to SW CM if firmware reports ICM disabled
                 fUseZeroSof = true;
@@ -4471,8 +4520,16 @@ bool OpenUSB4::start(IOService *provider) {
             }
         }
         if (!hrOk) {
-            setProperty("Stage2_Init_Failure", "host_router_timeout");
-            LOG("start: host router enumeration failed (ICM + SW CM SOF=0/SOF=PDF)");
+            if (fDiscreteFwCm) {
+                // Keep a more specific reason (e.g. discrete_icm_handshake_failed) if set.
+                if (!getProperty("Stage2_Init_Failure")) {
+                    setProperty("Stage2_Init_Failure", "host_router_timeout");
+                }
+                LOG("start: discrete host router enumeration failed (ICM only, SW CM not attempted)");
+            } else {
+                setProperty("Stage2_Init_Failure", "host_router_timeout");
+                LOG("start: host router enumeration failed (ICM + SW CM SOF=0/SOF=PDF)");
+            }
         }
     }
 
@@ -4587,7 +4644,13 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 (void)readMMIO32(NHI_REG_TX_OPTIONS_BASE);
                 fRingsStarted = false;
             }
-            if (fIcmMode) {
+            if (fIcmMode && fDiscreteFwCm) {
+                // No LC mailbox / ForcePower on Maple Ridge. Tell the firmware the driver is
+                // going away (NHI_MAILBOX_DRV_UNLOADS, as Linux icm_suspend() does).
+                // Sleep/wake is untested on real Maple Ridge hardware.
+                bool ok = nhiMailboxCmd(NHI_MAILBOX_DRV_UNLOADS, 0);
+                setProperty("Stage5_Discrete_DrvUnloads", ok ? "ok" : "timeout");
+            } else if (fIcmMode) {
                 // Linux pci.c:icl_nhi_suspend_noirq(): on firmware-managed ICM,
                 // send ICL_LC_GO2SX through VS_CAP_19/18 so firmware preserves state.
                 bool lcOk = iclNhiLcMailboxCmd(ICL_LC_GO2SX);
@@ -4646,13 +4709,15 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
         }
         publishHexProp("Stage5_Wake_PMCSR", wakePmcsr, 16);
 
-        if (!fIcmMode && (fPlatOscSupport & (1U << 18))) {
+        if (!fIcmMode && !fDiscreteFwCm && (fPlatOscSupport & (1U << 18))) {
             negotiateUSB4OSC();
         }
         IOSleep(100);
-        // Linux icl_nhi_resume(): ForcePower + LTR
-        assertForcePower(true);
-        configureLTR();
+        // Linux icl_nhi_resume(): ForcePower + LTR (integrated NHIs only)
+        if (!fDiscreteFwCm) {
+            assertForcePower(true);
+            configureLTR();
+        }
 
         // Ensure IOKit interrupt source stays disabled while reprogramming rings
         // and synchronously polling Host Router config space on wake.
@@ -4665,7 +4730,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             // Linux icm_complete(): re-send ICM_DRIVER_READY so firmware
             // re-enumerates switches and re-emits XDOMAIN_CONNECTED events.
             hrOk = icmInit();
-        } else {
+        } else if (!fDiscreteFwCm) {
             fUseZeroSof = true;
             hrOk = enumerateHostRouter();
             if (!hrOk) {

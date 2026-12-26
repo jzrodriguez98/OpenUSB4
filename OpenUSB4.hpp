@@ -69,6 +69,7 @@ private:
     bool fPCIOpened;
     uint32_t fHopCount;
     bool fForcePowerAsserted;
+    bool fDiscreteFwCm; // Maple Ridge: discrete controller, firmware ICM only (see USB4PlatformEntry)
     UInt8 fPmCapOffset;
 
     // Control Ring 0 DMA buffers

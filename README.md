@@ -46,8 +46,9 @@ Measured on an H3C MegaBook 14 (Lunar Lake Core Ultra 5 228V, macOS 26.7.3, `ASM
 | **Meteor Lake-M** | `7eb2` | `7eb4`, `7eb5` | 🧪 Built-in (awaiting test) |
 | **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | 🧪 Built-in (awaiting test) |
 | **Panther Lake-M/P** (Core Ultra Series 3) | `e333`, `e334`, `e433`, `e434` | `e34e`/`e34f`/`e360`/`e337`, `e44e`/`e44f`/`e460`/`e437` | 🧪 Built-in (awaiting test) |
+| **Maple Ridge** (discrete JHL8540/JHL8340 PCIe card, firmware ICM) | `1137`, `1134` | none (tunnel bridges sit below the card's own switch) | 🧪 Built-in (awaiting test; discrete cards also need the Apple Thunderbolt NHI spoof removed, see below) |
 
-Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple's native `IOThunderboltFamily.kext` already handles it) and **discrete controllers** (Alpine Ridge, Titan Ridge, Maple Ridge `1137`/`1134`).
+Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple's native `IOThunderboltFamily.kext` already handles it) and the older discrete controllers (Alpine Ridge, Titan Ridge).
 
 ## Install
 
@@ -63,6 +64,15 @@ Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple'
 | `-openusb4_off` | Completely skips loading OpenUSB4 (emergency kill switch; legacy `-lnlusb4_off` also works). |
 | `-openusb4_nonet` | Disables the Thunderbolt Bridge (`bridge0`) virtual Ethernet device while keeping USB4 PCIe tunneling. |
 | `-openusb4_noe2e` | Disables NHI hardware E2E flow control (`TBNET_E2E`) on the ThunderboltIP RX ring (enabled by default). |
+
+### Discrete Maple Ridge add-in cards (experimental)
+
+Maple Ridge (`8086:1137` 4C / `8086:1134` 2C, e.g. JHL8540 cards) runs the firmware ICM, so OpenUSB4 uses the same ICM path as Tiger Lake with the integrated-only parts turned off: no ForcePower / LTR (`VS_CAP_22/15/16`), no LC mailbox (`VS_CAP_18/19`), no `VS_CAP_10/11` UUID reads, no `_OSC` USB4 grant, no PHY port reset on boot (it would retrain links that already carry PCIe tunnels), and no SW CM fallback if the ICM handshake fails (the kext then stays passive and sets `Stage2_Init_Failure`).
+
+- The card must enumerate with its real ID. Remove any SSDT that spoofs the NHI to `0x15EB` / class `0x088000` (that is what makes Apple's `IOThunderboltFamily` bind), otherwise OpenUSB4 never matches and Apple's family conflicts with `TBReportNodes`.
+- Check `kextstat | grep IOThunderbolt` shows nothing from Apple, and that your PCIe hot-plug still works (the firmware builds the tunnels itself).
+- Sleep/wake (sends `NHI_MAILBOX_DRV_UNLOADS`, then `ICM_DRIVER_READY` on wake) is untested on real hardware.
+- Useful when reporting: `ioreg -l -w0 -r -c OpenUSB4`, `system_profiler SPThunderboltDataType`, `log show --last boot | grep OpenUSB4`. The host router DID printed by `ICM HOST ROUTER:` can be added to `hrSwitchDid` for a proper name.
 
 ## Known notes
 

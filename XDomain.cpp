@@ -333,7 +333,8 @@ void OpenUSB4::xdomainOnConnect(const uint8_t *localUuid, const uint8_t *remoteU
     memcpy(fXdLocalUuid, localUuid, 16);
     memcpy(fXdRemoteUuid, remoteUuid, 16);
     // Linux icm_icl_set_uuid(): root switch UUID = VS_CAP_10/11 + ffffffff x2
-    if (fPCIDevice) {
+    // (discrete Maple Ridge has no VS_CAP_10/11: the ICM event's local UUID is the root UUID)
+    if (fPCIDevice && !fDiscreteFwCm) {
         uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
         uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
         memcpy(fXdRootUuid, &c10, 4);
