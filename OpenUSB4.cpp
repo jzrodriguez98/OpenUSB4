@@ -3422,7 +3422,7 @@ void OpenUSB4::publishLinkDiagnostics(const char *tag) {
     if (!fRingsStarted || !fBar0Base || !tag) {
         return;
     }
-    char buf[256];
+    char buf[512];
     int pos = 0;
 
     uint32_t sw[5] = {0};
@@ -3459,9 +3459,8 @@ void OpenUSB4::publishLinkDiagnostics(const char *tag) {
         uint32_t ld = (lc[1] & USB4_LANE_CS_1_LD) ? 1 : 0;
         uint32_t lb = (lc[1] & USB4_LANE_CS_1_LB) ? 1 : 0;
         int n = snprintf(buf + pos, rem,
-                         " %s:p%u st=%u(%s) spd=0x%x w=%u sup=0x%x/0x%x tgt=0x%x/%u ld=%u lb=%u",
-                         name, port, st, usb4LaneStateName(st), cSpd, cWid,
-                         sSpd, sWid, tSpd, tWid, ld, lb);
+            " %s:p%u st=%u(%s) spd=0x%x w=%u sup=0x%x/0x%x tgt=0x%x/%u ld=%u lb=%u raw0=0x%08x raw1=0x%08x",
+            name, port, st, usb4LaneStateName(st), cSpd, cWid, sSpd, sWid, tSpd, tWid, ld, lb, lc[0], lc[1]);
         if (n > 0 && static_cast<size_t>(n) < rem) pos += n;
     };
 
