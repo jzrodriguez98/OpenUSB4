@@ -1124,7 +1124,8 @@ bool OpenUSB4::txControlPacket(uint8_t pdf, const uint32_t *beWords, uint32_t wo
 bool OpenUSB4::icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
                           uint8_t *respBuf, uint32_t respBufCap,
                           uint32_t *outRespLen, uint8_t expectedCode,
-                          uint32_t timeoutMs) {
+                          uint32_t timeoutMs, uint32_t maxAttempts) {
+    if (maxAttempts == 0) maxAttempts = 1;
     if (!fRingsStarted || !fTxRing || !fRxRing || !reqBytes ||
         reqLen == 0 || (reqLen % 4) != 0 || (reqLen + 4) > CTRL_FRAME_SIZE) {
         return false;
@@ -1154,7 +1155,7 @@ bool OpenUSB4::icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
         setProperty("Stage2_ICM_TxWire", wireHex);
     }
 
-    for (uint32_t attempt = 0; attempt < 3; attempt++) {
+    for (uint32_t attempt = 0; attempt < maxAttempts; attempt++) {
         if (!ensureControlTxSlot()) {
             LOG("ICM: TX ring full");
             break;
@@ -1174,7 +1175,7 @@ bool OpenUSB4::icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
         fTxHead = (fTxHead + 1) % CTRL_TX_RING_SIZE;
         writeMMIO32(NHI_REG_TX_RING_BASE + 8, static_cast<uint32_t>(fTxHead) << 16);
         LOG("ICM: CMD code=0x%02x len=%u attempt=%u/%u",
-            reqBytes[0], reqLen, attempt + 1, 3);
+            reqBytes[0], reqLen, attempt + 1, maxAttempts);
 
         uint32_t gotPackets = 0;
         uint32_t totalPackets = 1;
@@ -1287,7 +1288,7 @@ bool OpenUSB4::icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
             repostRxSlot(idx);
         }
         char attemptStr[32];
-        snprintf(attemptStr, sizeof(attemptStr), "attempt %u/%u", attempt + 1, 3);
+        snprintf(attemptStr, sizeof(attemptStr), "attempt %u/%u", attempt + 1, maxAttempts);
         setProperty("Stage2_ICM_Attempts", attemptStr);
     }
 
@@ -1441,6 +1442,27 @@ void OpenUSB4::icmResetConnectedPhyPorts() {
     (void)icmResetPhyPort(1);
 }
 
+// Poll REG_FW_STS until NVM_AUTH_DONE (bit 31) is set or timeoutMs elapses.
+// Returns true when auth is done. Publishes Stage2_ICM_FW_STS / Stage2_ICM_NVM_Auth.
+bool OpenUSB4::waitIcmNvmAuth(uint32_t timeoutMs, uint32_t pollMs, uint32_t *outFwSts) {
+    if (!fBar0Base || fBar0Len < NHI_REG_FW_STS + 4U) {
+        if (outFwSts) *outFwSts = 0xffffffffU;
+        return false;
+    }
+    if (pollMs == 0) pollMs = 1;
+    uint32_t fwSts = readMMIO32(NHI_REG_FW_STS);
+    uint32_t polls = timeoutMs / pollMs;
+    for (uint32_t i = 0; i < polls && !(fwSts & NHI_REG_FW_STS_NVM_AUTH); i++) {
+        IOSleep(pollMs);
+        fwSts = readMMIO32(NHI_REG_FW_STS);
+    }
+    const bool done = (fwSts & NHI_REG_FW_STS_NVM_AUTH) != 0;
+    if (outFwSts) *outFwSts = fwSts;
+    publishHexProp("Stage2_ICM_FW_STS", fwSts, 32);
+    setProperty("Stage2_ICM_NVM_Auth", done ? "done" : "pending");
+    return done;
+}
+
 // Linux __icm_driver_ready(): after ICM_DRIVER_READY succeeds, poll the root
 // switch config space until the firmware opens it to TB_CFG_PKG_READ.
 bool OpenUSB4::icmInit() {
@@ -1452,14 +1474,8 @@ bool OpenUSB4::icmInit() {
     // On a cold boot with a cable attached, NVM auth can still be in flight
     // when our kext starts; sending the handshake too early loses the boot-time
     // XDOMAIN_CONNECTED notification.
-    uint32_t fwSts = readMMIO32(NHI_REG_FW_STS);
-    for (int i = 0; i < 100 && !(fwSts & NHI_REG_FW_STS_NVM_AUTH); i++) {
-        IOSleep(1);
-        fwSts = readMMIO32(NHI_REG_FW_STS);
-    }
-    publishHexProp("Stage2_ICM_FW_STS", fwSts, 32);
-    setProperty("Stage2_ICM_NVM_Auth",
-                (fwSts & NHI_REG_FW_STS_NVM_AUTH) ? "done" : "pending");
+    uint32_t fwSts = 0;
+    (void)waitIcmNvmAuth(100, 1, &fwSts);
     if (!(fwSts & NHI_REG_FW_STS_ICM_EN)) {
         if (!fDiscreteFwCm) {
             setProperty("Stage2_ICM_Mode", "sw_cm");
@@ -2937,7 +2953,8 @@ void OpenUSB4::publishHostTbTopology(uint16_t vid, uint16_t did, uint8_t rev,
 void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                                       uint16_t dsVid, uint16_t dsDid, uint8_t dsRev,
                                       uint8_t dsVer, uint8_t dsUpPort, uint8_t dsLane0Cap,
-                                      uint8_t dsLane1Port, uint8_t dsLane1Cap) {
+                                      uint8_t dsLane1Port, uint8_t dsLane1Cap,
+                                      const char *dsVendorName, const char *dsModelName) {
     if (!slot || !slot->hostLane0Node) {
         return;
     }
@@ -2980,8 +2997,9 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
         removeDownstreamTbNode(slot);
         return;
     }
-    const char *vName = tbLookupVendorName(dsVid);
-    const char *mName = tbLookupModelName(dsVid, dsDid);
+    // Prefer the names read from the device's own DROM; fall back to the static tables.
+    const char *vName = (dsVendorName && dsVendorName[0]) ? dsVendorName : tbLookupVendorName(dsVid);
+    const char *mName = (dsModelName && dsModelName[0]) ? dsModelName : tbLookupModelName(dsVid, dsDid);
     uint64_t dsUid = readRouterUID(dsRoute, dsVid, dsDid, dsLane0Cap != 0);
     uint32_t dsReportVer = (dsVer >= 0x10U) ? 0x20U : 0x03U;
 
@@ -3090,7 +3108,141 @@ void OpenUSB4::removeDownstream2TbNode(USB4PortSlot *slot) {
 // IOThunderboltSwitchUSB4 (Depth >= 1), so those nodes are built from reads of
 // the downstream routers' header and lane adapters.
 // ---------------------------------------------------------------------------
-bool OpenUSB4::probeRouterReadOnly(uint64_t route, USB4RouterProbe *out) {
+// Read a block of a router's DROM through the firmware ICM (USB4 "DROM read" command, 0x20).
+// Mirrors Linux icm_usb4_switch_op/icm_usb4_dom_read: the firmware owns the router, so the
+// DROM is fetched with an ICM command instead of router-operation config writes.
+// byteOffset is the byte offset into the DROM, dwordCount is 1..16.
+bool OpenUSB4::icmUsb4DromReadBlock(uint64_t route, uint32_t byteOffset, uint32_t dwordCount,
+                                    uint8_t *out) {
+    if (!out || dwordCount == 0 || dwordCount > 16 || !fIcmMode || fIcmProtoVersion < 3) {
+        return false;
+    }
+    uint8_t req[0x54];
+    uint8_t resp[0x54];
+    bzero(req, sizeof(req));
+    bzero(resp, sizeof(resp));
+    req[0] = 0x20;
+    uint32_t hi = static_cast<uint32_t>(route >> 32);
+    uint32_t lo = static_cast<uint32_t>(route & 0xffffffffU);
+    uint32_t cmd = (dwordCount << 15) | (byteOffset & 0x7fffU);
+    uint16_t flags = 0x24;
+    memcpy(&req[4], &hi, 4);
+    memcpy(&req[8], &lo, 4);
+    memcpy(&req[12], &cmd, 4);
+    memcpy(&req[16], &flags, 2);
+    uint32_t respLen = 0;
+    if (!icmRequest(req, sizeof(req), resp, sizeof(resp), &respLen, 0x20, 400, 1)) {
+        return false;
+    }
+    uint16_t status;
+    memcpy(&status, &resp[0x12], 2);
+    if ((resp[1] & 0x01U) != 0 || status != 0) {
+        return false;
+    }
+    memcpy(out, &resp[0x14], dwordCount * 4U);
+    return true;
+}
+
+// Copy a DROM string entry: drop trailing NUL/space padding, stop at the first byte that is
+// not printable ASCII, keep at most 63 characters.
+static void dromCopyString(char *dst, const uint8_t *src, size_t n) {
+    while (n > 0 && (src[n - 1] == 0x00 || src[n - 1] == 0x20)) {
+        n--;
+    }
+    if (n == 0) {
+        return;
+    }
+    size_t len = (n < 63) ? n : 63;
+    size_t i = 0;
+    for (; i < len; i++) {
+        if (src[i] < 0x20 || src[i] > 0x7e) {
+            break;
+        }
+    }
+    memmove(dst, src, i);
+    dst[i] = '\0';
+}
+
+// Read and parse the DROM of the router at `route` (USB4 routers only, ROUTER_CS_4 ver >= 0x10).
+// Fills probe->vendor / model / dromVid / dromDid. Never writes router state.
+bool OpenUSB4::readRouterDromICM(uint64_t route, USB4RouterProbe *probe) {
+    if (!probe || route == 0 || !fIcmMode || fIcmProtoVersion < 3 || probe->ver < 0x10) {
+        return false;
+    }
+    uint8_t drom[0x200];
+    bzero(drom, sizeof(drom));
+    // Header first (4 dwords), then the rest in blocks of up to 16 dwords.
+    if (!icmUsb4DromReadBlock(route, 0, 4, drom)) {
+        return false;
+    }
+    const uint32_t dromRev = drom[13];
+    const uint32_t dataLen = static_cast<uint32_t>(drom[14]) | ((static_cast<uint32_t>(drom[15]) & 0x0fU) << 8);
+    const uint32_t total = dataLen + 13U;
+    const uint32_t entStart = (dromRev == 3U) ? 0x10U : 0x16U;
+    if (total < entStart || dataLen >= 0x1f4U) {
+        return false;
+    }
+    if (dataLen >= 4U) {
+        uint32_t totalDw = (dataLen + 0x10U) >> 2;
+        uint32_t remain = totalDw - 4U;
+        uint32_t off = 0x10U;
+        for (uint32_t dwDone = 4U; dwDone < totalDw; dwDone += 16U) {
+            uint32_t n = remain < 16U ? remain : 16U;
+            if (off + n * 4U > sizeof(drom)) {
+                return false;
+            }
+            if (!icmUsb4DromReadBlock(route, off, n, &drom[off])) {
+                return false;
+            }
+            remain -= 16U;
+            off += 0x40U;
+        }
+    }
+    if (dromRev != 3U && dataLen >= 9U) {
+        uint16_t v = static_cast<uint16_t>(drom[0x10] | (drom[0x11] << 8));
+        uint16_t d = static_cast<uint16_t>(drom[0x12] | (drom[0x13] << 8));
+        if (v != 0x0000U && v != 0xffffU) {
+            probe->dromVid = v;
+            probe->dromDid = d;
+            probe->dromRev = drom[0x14];
+            probe->dromHasRev = 1;
+        }
+    }
+    uint32_t pos = entStart;
+    while (pos + 2U <= total) {
+        uint32_t elen = drom[pos];
+        if (elen < 2U || pos + elen > total) {
+            break;
+        }
+        uint8_t type = drom[pos + 1];
+        if ((type & 0x80U) == 0) {   // bit 7 set = port entry, skipped
+            type &= 0x3fU;
+            if (type == 1 && probe->vendor[0] == 0) {
+                dromCopyString(probe->vendor, &drom[pos + 2], elen - 2U);
+            } else if (type == 2 && probe->model[0] == 0) {
+                dromCopyString(probe->model, &drom[pos + 2], elen - 2U);
+            } else if (type == 9 && elen >= 0x0fU) {
+                uint16_t v = static_cast<uint16_t>(drom[pos + 4] | (drom[pos + 5] << 8));
+                uint16_t d = static_cast<uint16_t>(drom[pos + 6] | (drom[pos + 7] << 8));
+                if (v != 0x0000U && v != 0xffffU) {
+                    probe->dromVid = v;
+                    probe->dromDid = d;
+                }
+            }
+        }
+        pos += elen;
+    }
+    if (probe->vendor[0] == 0 && probe->model[0] == 0 && probe->dromVid == 0) {
+        return false;
+    }
+    probe->dromOk = 1;
+    LOG("Stage 6 (DROM): route=0x%llx rev=%u id=%04x:%04x hwRev=0x%02x v=\"%s\" m=\"%s\"",
+        (unsigned long long)route, dromRev, probe->dromVid, probe->dromDid, probe->dromRev,
+        probe->vendor, probe->model);
+    return true;
+}
+
+bool OpenUSB4::probeRouterReadOnly(uint64_t route, USB4RouterProbe *out, bool readDrom) {
     if (!out) {
         return false;
     }
@@ -3121,6 +3273,9 @@ bool OpenUSB4::probeRouterReadOnly(uint64_t route, USB4RouterProbe *out) {
         dumpCapList(route, kUSB4SpacePort, out->upPort, static_cast<uint8_t>(ph[1] & 0xffU),
                     caps, sizeof(caps), &laneOff, &adapOff, &usb4Off);
         out->upLaneCap = laneOff;
+    }
+    if (readDrom) {
+        (void)readRouterDromICM(route, out);   // best effort: names only, failure is harmless
     }
     out->headerOk = 1;
     return true;
@@ -3170,15 +3325,17 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
     uint64_t uid = readRouterUID(route2, r2->vid, r2->did, r2->upLaneCap != 0);
     uint32_t reportVer = (r2->ver >= 0x10U) ? 0x20U : 0x03U;
     sw->setName("IOThunderboltSwitchUSB4");
+    const char *vName2 = (r2->dromOk && r2->vendor[0]) ? r2->vendor : tbLookupVendorName(r2->vid);
+    const char *mName2 = (r2->dromOk && r2->model[0]) ? r2->model : tbLookupModelName(r2->vid, r2->did);
     tbSetSwitchProperties(sw, 2, route2, uid, r2->vid, r2->did, r2->rev, reportVer, r2->upPort,
-                          tbLookupVendorName(r2->vid), tbLookupModelName(r2->vid, r2->did));
+                          vName2, mName2);
     slot->ds2SwitchNode = sw;
     slot->ds2Route = route2;
     slot->ds2Port = downPort;
 
     bumpTbGeneration();
     LOG("Stage 6: Published 2nd-hop %s %s on Receptacle %u (route=0x%llx uid=0x%llx)",
-        tbLookupVendorName(r2->vid), tbLookupModelName(r2->vid, r2->did), slot->receptacleId,
+        vName2, mName2, slot->receptacleId,
         (unsigned long long)route2, (unsigned long long)uid);
 }
 
@@ -3243,15 +3400,16 @@ bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1)
         return false; // already published
     }
     USB4RouterProbe r2;
-    if (!probeRouterReadOnly(route2, &r2)) {
+    if (!probeRouterReadOnly(route2, &r2, true)) {
         snprintf(val, sizeof(val), "probe_failed route=0x%llx port=%u rx=[%s]",
                  (unsigned long long)route2, child, fLastCfgDiag);
         setProperty(key, val);
         return true;
     }
     publishDownstream2TbNode(slot, route2, child, childLaneCap, &r2);
-    snprintf(val, sizeof(val), "published route=0x%llx via_port=%u VID=0x%04x DID=0x%04x up=%u ver=0x%02x",
-             (unsigned long long)route2, child, r2.vid, r2.did, r2.upPort, r2.ver);
+    snprintf(val, sizeof(val), "published route=0x%llx via_port=%u VID=0x%04x DID=0x%04x up=%u ver=0x%02x drom=%u v=\"%s\" m=\"%s\"",
+             (unsigned long long)route2, child, r2.vid, r2.did, r2.upPort, r2.ver,
+             r2.dromOk, r2.dromOk ? r2.vendor : "", r2.dromOk ? r2.model : "");
     setProperty(key, val);
     return false;
 }
@@ -3303,7 +3461,8 @@ void OpenUSB4::icmReportDownstream(const char *why) {
 
         const uint64_t route1 = slot->lane0Port; // hop 1 = host lane-0 port number
         USB4RouterProbe r1;
-        const bool ok = probeRouterReadOnly(route1, &r1);
+        const bool needNames = !slot->dsSwitchNode || slot->icmDsProbeTries == 0xffU;
+        const bool ok = probeRouterReadOnly(route1, &r1, needNames);
         const bool fallbackPublished = (slot->dsSwitchNode && slot->icmDsProbeTries == 0xffU);
 
         if (ok && (!slot->dsSwitchNode || fallbackPublished)) {
@@ -3311,11 +3470,14 @@ void OpenUSB4::icmReportDownstream(const char *why) {
                 removeDownstreamTbNode(slot);
             }
             publishDownstreamTbNode(slot, route1, r1.vid, r1.did, r1.rev, r1.ver,
-                                    r1.upPort, r1.upLaneCap, 0, 0);
+                                    r1.upPort, r1.upLaneCap, 0, 0,
+                                    r1.dromOk ? r1.vendor : nullptr,
+                                    r1.dromOk ? r1.model : nullptr);
             slot->icmDsProbeTries = 0;
             snprintf(val, sizeof(val),
-                     "published (%s) route=0x%llx VID=0x%04x DID=0x%04x up=%u ver=0x%02x spd=0x%x w=%u",
-                     why, (unsigned long long)route1, r1.vid, r1.did, r1.upPort, r1.ver, curSpd, curW);
+                     "published (%s) route=0x%llx VID=0x%04x DID=0x%04x rev=0x%02x up=%u ver=0x%02x spd=0x%x w=%u drom=%u v=\"%s\" m=\"%s\"",
+                     why, (unsigned long long)route1, r1.vid, r1.did, r1.rev, r1.upPort, r1.ver, curSpd, curW,
+                     r1.dromOk, r1.dromOk ? r1.vendor : "", r1.dromOk ? r1.model : "");
             setProperty(key, val);
             LOG("ICM report: P%02u %s", slot->lane0Port, val);
         } else if (!ok && !slot->dsSwitchNode) {
@@ -4828,8 +4990,27 @@ bool OpenUSB4::start(IOService *provider) {
             }
         } else {
             // Firmware ICM path (e.g. Tiger Lake when ACPI _OSC does not grant native USB4).
+            bool discreteReady = true;
+            if (fDiscreteFwCm) {
+                // Discrete controllers need their NVM authentication to finish before the
+                // firmware CM answers ICM commands; wait up to 3 s (50 ms steps).
+                uint32_t waitSts = 0;
+                discreteReady = waitIcmNvmAuth(3000, 50, &waitSts);
+                if (!discreteReady) {
+                    setProperty("Stage2_ICM_Mode", "nvm_auth_timeout");
+                    LOG("start: discrete ICM NVM_AUTH_DONE timeout (fw_sts=0x%08x)", waitSts);
+                }
+            }
             uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
             setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
+            if (fDiscreteFwCm && discreteReady && opMode == 0) {
+                setProperty("Stage2_ICM_Mode", "safe_mode");
+                LOG("start: discrete controller is in firmware safe mode (opMode=0)");
+                discreteReady = false;
+            }
+            if (!discreteReady) {
+                setProperty("Stage2_Init_Failure", "discrete_icm_not_ready");
+            } else {
             if (opMode == NHI_FW_CM_MODE) {
                 bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
                 setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
@@ -4851,6 +5032,7 @@ bool OpenUSB4::start(IOService *provider) {
                     hrOk = enumerateHostRouter();
                 }
             }
+            } // discreteReady
         }
         if (!hrOk) {
             if (fDiscreteFwCm) {

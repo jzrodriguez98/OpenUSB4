@@ -57,8 +57,8 @@ static constexpr USB4PlatformEntry kUSB4PlatformTable[] = {
     // Maple Ridge (JHL8540 4C / JHL8340 2C) discrete Thunderbolt 4 controllers, firmware ICM.
     // The PCIe tunnel bridges sit below the controller's own upstream switch, not next to
     // the NHI, so there is no TRP pairing (trpDid0/1 = 0 -> discoverTRPBridges() is skipped).
-    { USB4_PCI_VENDOR_INTEL, 0x1137, 0x0000, 0x0000, 0x0000, "Maple Ridge Thunderbolt 4 Host Router (4C)", true },
-    { USB4_PCI_VENDOR_INTEL, 0x1134, 0x0000, 0x0000, 0x0000, "Maple Ridge Thunderbolt 4 Host Router (2C)", true },
+    { USB4_PCI_VENDOR_INTEL, 0x1137, 0x0000, 0x0000, 0x0000, "Intel Maple Ridge 4C USB4 Host Router", true },
+    { USB4_PCI_VENDOR_INTEL, 0x1134, 0x0000, 0x0000, 0x0000, "Intel Maple Ridge 2C USB4 Host Router", true },
 };
 
 static inline const USB4PlatformEntry *usb4FindPlatformByNhi(uint16_t vendorId, uint16_t nhiDid) {
