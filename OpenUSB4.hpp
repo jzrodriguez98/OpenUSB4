@@ -23,6 +23,27 @@ class TBNetController;
 #define CTRL_FRAME_SIZE     256
 #define MAX_USB4_PORTS      4
 
+// Read-only snapshot of a downstream router header (firmware-ICM reporting path).
+struct USB4RouterProbe {
+    uint16_t vid;
+    uint16_t did;
+    uint8_t  rev;
+    uint8_t  ver;         // ROUTER_CS_4[31:24]
+    uint8_t  upPort;      // upstream adapter number
+    uint8_t  maxPort;
+    uint8_t  upLaneCap;   // Lane adapter cap offset on the upstream port (0 if unknown)
+    uint8_t  headerOk;
+    // DROM identity, filled only by readRouterDromICM() (discrete firmware-ICM, read-only)
+    uint8_t  dromOk;      // 1 if a DROM was read and parsed
+    uint8_t  _pad0;
+    uint16_t dromVid;     // USB4 product descriptor / TBT3 header vendor ID
+    uint16_t dromDid;     // USB4 product descriptor / TBT3 header model ID
+    uint8_t  dromRev;
+    uint8_t  dromHasRev;
+    char     vendor[64];  // DROM vendor name (printable ASCII, NUL terminated)
+    char     model[64];   // DROM model name
+};
+
 struct USB4PortSlot {
     uint8_t      lane0Port;      // Host Router Lane 0 port (e.g., 1 or 3)
     uint8_t      lane1Port;      // Host Router Lane 1 port (e.g., 2 or 4)
@@ -56,6 +77,15 @@ struct USB4PortSlot {
     IOThunderboltSwitchUSB4 *dsSwitchNode;
     IOThunderboltPort       *dsSwPort0Node;
     IOThunderboltPort       *dsSwPort1Node;
+
+    // Firmware-ICM (discrete Maple Ridge) read-only reporting only:
+    // second hop below the first downstream router (e.g. dock/hub -> enclosure).
+    IOThunderboltPort       *ds2DownPortNode;   // child of dsSwitchNode: downstream lane port
+    IOThunderboltPort       *ds2LinkPortNode;   // child of ds2DownPortNode: upstream port of router 2
+    IOThunderboltSwitchUSB4 *ds2SwitchNode;     // child of ds2LinkPortNode (Depth = 2)
+    uint64_t                 ds2Route;
+    uint8_t                  ds2Port;           // lane 0 port on router 1 that leads to router 2
+    uint8_t                  icmDsProbeTries;   // failed first-hop header reads since link-up
 };
 
 class OpenUSB4 : public IOService {
@@ -69,6 +99,7 @@ private:
     bool fPCIOpened;
     uint32_t fHopCount;
     bool fForcePowerAsserted;
+    bool fDiscreteFwCm; // Maple Ridge: discrete controller, firmware ICM only (see USB4PlatformEntry)
     UInt8 fPmCapOffset;
 
     // Control Ring 0 DMA buffers
@@ -179,7 +210,7 @@ private:
     bool     fLinkDiagDirty;
     bool     fLinkDiagValid;
     uint32_t fLinkDiagTicks;
-    char     fLinkDiagLast[256];
+    char     fLinkDiagLast[1024];
 
     // Stage 7: USB4 XDomain / Apple ThunderboltIP networking
     bool     fXdUp;
@@ -313,7 +344,8 @@ private:
     bool icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
                     uint8_t *respBuf, uint32_t respBufCap,
                     uint32_t *outRespLen, uint8_t expectedCode,
-                    uint32_t timeoutMs);
+                    uint32_t timeoutMs, uint32_t maxAttempts = 3);
+    bool waitIcmNvmAuth(uint32_t timeoutMs, uint32_t pollMs, uint32_t *outFwSts);
     bool icmDriverReady();
     bool icmResetPhyPort(uint8_t phyPort);
     void icmResetConnectedPhyPorts();
@@ -383,9 +415,21 @@ private:
     void publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                                  uint16_t dsVid, uint16_t dsDid, uint8_t dsRev,
                                  uint8_t dsVer, uint8_t dsUpPort, uint8_t dsLane0Cap,
-                                 uint8_t dsLane1Port, uint8_t dsLane1Cap);
+                                 uint8_t dsLane1Port, uint8_t dsLane1Cap,
+                                 const char *dsVendorName = nullptr,
+                                 const char *dsModelName = nullptr);
     void removeDownstreamTbNode(USB4PortSlot *slot);
+    void removeDownstream2TbNode(USB4PortSlot *slot);
     void teardownHostTbTopology();
+
+    // Discrete firmware-ICM: read-only downstream reporting (never writes router state)
+    bool probeRouterReadOnly(uint64_t route, USB4RouterProbe *out, bool readDrom = false);
+    bool icmUsb4DromReadBlock(uint64_t route, uint32_t byteOffset, uint32_t dwordCount, uint8_t *out);
+    bool readRouterDromICM(uint64_t route, USB4RouterProbe *probe);
+    void icmReportDownstream(const char *why);
+    bool icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1);
+    void publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uint8_t downPort,
+                                  uint8_t downLaneCap, const USB4RouterProbe *r2);
 
     // MSI interrupt handling & event-driven watchdog
     bool installInterruptSources();
