@@ -33,6 +33,15 @@ struct USB4RouterProbe {
     uint8_t  maxPort;
     uint8_t  upLaneCap;   // Lane adapter cap offset on the upstream port (0 if unknown)
     uint8_t  headerOk;
+    // DROM identity, filled only by readRouterDromICM() (discrete firmware-ICM, read-only)
+    uint8_t  dromOk;      // 1 if a DROM was read and parsed
+    uint8_t  _pad0;
+    uint16_t dromVid;     // USB4 product descriptor / TBT3 header vendor ID
+    uint16_t dromDid;     // USB4 product descriptor / TBT3 header model ID
+    uint8_t  dromRev;
+    uint8_t  dromHasRev;
+    char     vendor[64];  // DROM vendor name (printable ASCII, NUL terminated)
+    char     model[64];   // DROM model name
 };
 
 struct USB4PortSlot {
@@ -335,7 +344,8 @@ private:
     bool icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
                     uint8_t *respBuf, uint32_t respBufCap,
                     uint32_t *outRespLen, uint8_t expectedCode,
-                    uint32_t timeoutMs);
+                    uint32_t timeoutMs, uint32_t maxAttempts = 3);
+    bool waitIcmNvmAuth(uint32_t timeoutMs, uint32_t pollMs, uint32_t *outFwSts);
     bool icmDriverReady();
     bool icmResetPhyPort(uint8_t phyPort);
     void icmResetConnectedPhyPorts();
@@ -405,13 +415,17 @@ private:
     void publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                                  uint16_t dsVid, uint16_t dsDid, uint8_t dsRev,
                                  uint8_t dsVer, uint8_t dsUpPort, uint8_t dsLane0Cap,
-                                 uint8_t dsLane1Port, uint8_t dsLane1Cap);
+                                 uint8_t dsLane1Port, uint8_t dsLane1Cap,
+                                 const char *dsVendorName = nullptr,
+                                 const char *dsModelName = nullptr);
     void removeDownstreamTbNode(USB4PortSlot *slot);
     void removeDownstream2TbNode(USB4PortSlot *slot);
     void teardownHostTbTopology();
 
     // Discrete firmware-ICM: read-only downstream reporting (never writes router state)
-    bool probeRouterReadOnly(uint64_t route, USB4RouterProbe *out);
+    bool probeRouterReadOnly(uint64_t route, USB4RouterProbe *out, bool readDrom = false);
+    bool icmUsb4DromReadBlock(uint64_t route, uint32_t byteOffset, uint32_t dwordCount, uint8_t *out);
+    bool readRouterDromICM(uint64_t route, USB4RouterProbe *probe);
     void icmReportDownstream(const char *why);
     bool icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1);
     void publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uint8_t downPort,
